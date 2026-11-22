@@ -135,10 +135,20 @@ export const getCaregiverOverallReport = async (req, res) => {
 };
 
 
+
+
+
+
 export const getCaregiverPatientWiseReport = async (req, res) => {
     try {
-        const { caregiver_id, start_date, end_date } = req.body;
+        const {
+            caregiver_id,
+            start_date,
+            end_date,
+            returnPending = false,
+        } = req.body;
 
+        // 1. Validation
         if (!caregiver_id || !start_date || !end_date) {
             return res.status(400).json({
                 success: false,
@@ -146,39 +156,109 @@ export const getCaregiverPatientWiseReport = async (req, res) => {
             });
         }
 
-        const startDate = new Date(`${start_date}T00:00:00`);
-        const endDate = new Date(`${end_date}T23:59:59`);
+        const caregiverId = Number(caregiver_id);
 
-        const assignments = await prisma.completed_tasks.findMany({
-            where: {
-                caregiver_id: Number(caregiver_id),
+        // Handle both boolean true and string "true"
+        const shouldReturnPending =
+            returnPending === true || returnPending === "true";
 
-                actual_time_done: {
-                    gte: startDate,
-                    lte: endDate,
-                },
-            },
+        const isValidDate = (date) => {
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
 
-            include: {
-                care_tasks: true,
+            const parsed = new Date(`${date}T00:00:00.000Z`);
 
-                patients: {
-                    select: {
-                        patient_id: true,
-                        category: true,
+            return (
+                !Number.isNaN(parsed.getTime()) &&
+                parsed.toISOString().slice(0, 10) === date
+            );
+        };
+
+        if (
+            !Number.isInteger(caregiverId) ||
+            caregiverId <= 0 ||
+            !isValidDate(start_date) ||
+            !isValidDate(end_date) ||
+            start_date > end_date
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid caregiver_id or date range",
+            });
+        }
+
+        // 2. Calculate UTC date boundaries
+        const startDate = new Date(`${start_date}T00:00:00.000Z`);
+
+        const endDateExclusive = new Date(`${end_date}T00:00:00.000Z`);
+        endDateExclusive.setUTCDate(
+            endDateExclusive.getUTCDate() + 1
+        );
+
+        // 3. Fetch completed tasks within the selected date range
+        const completedTasksPromise =
+            prisma.completed_tasks.findMany({
+                where: {
+                    caregiver_id: caregiverId,
+                    actual_time_done: {
+                        gte: startDate,
+                        lt: endDateExclusive,
                     },
                 },
-            },
+                include: {
+                    care_tasks: true,
+                    patients: {
+                        select: {
+                            patient_id: true,
+                            category: true,
+                        },
+                    },
+                },
+                orderBy: {
+                    actual_time_done: "asc",
+                },
+            });
 
-            orderBy: {
-                patient_id: "asc",
-            },
-        });
+        // 4. Fetch pending tasks
+        const pendingTasksPromise = shouldReturnPending
+            ? prisma.task_assignments.findMany({
+                where: {
+                    caregiver_id: caregiverId,
+                    status: "pending",
 
-        // GROUPING
+                    // Include assignments created before the
+                    // end of the selected date range.
+                    created_at: {
+                        lt: endDateExclusive,
+                    },
+                },
+                include: {
+                    care_tasks: true,
+                    patients: {
+                        select: {
+                            patient_id: true,
+                            category: true,
+                        },
+                    },
+                },
+                orderBy: {
+                    created_at: "asc",
+                },
+            })
+            : Promise.resolve([]);
+
+        // 5. Execute both queries
+        const [
+            completedTasks,
+            pendingTasks,
+        ] = await Promise.all([
+            completedTasksPromise,
+            pendingTasksPromise,
+        ]);
+
+        // 6. Group tasks patient-wise
         const groupedReport = {};
 
-        assignments.forEach((task) => {
+        const addTaskToGroup = (task, isPending = false) => {
             const patientId = task.patients?.patient_id;
 
             if (!patientId) return;
@@ -193,45 +273,78 @@ export const getCaregiverPatientWiseReport = async (req, res) => {
             }
 
             groupedReport[patientId].tasks.push({
-                completed_task_id:
-                    task.completed_task_id,
+                completed_task_id: isPending
+                    ? null
+                    : task.completed_task_id,
 
                 assignment_id: task.assignment_id,
 
-                completed_at: task.actual_time_done,
+                task_id: task.task_id,
 
-                status: task.status,
+                completed_at: isPending
+                    ? null
+                    : task.actual_time_done,
 
-                observation: task.observation,
+                status: isPending
+                    ? "pending"
+                    : task.status,
+
+                observation: isPending
+                    ? null
+                    : task.observation,
 
                 task: task.care_tasks
                     ? {
                         task_id: task.care_tasks.task_id,
-                        description:
-                            task.care_tasks.description,
-
-                        task_category:
-                            task.care_tasks.task_category,
-                        scheduled_time:
-                            task.care_tasks.scheduled_time,
+                        description: task.care_tasks.description,
+                        task_category: task.care_tasks.task_category,
+                        scheduled_time: task.care_tasks.scheduled_time,
                     }
                     : null,
             });
 
-            groupedReport[patientId].total_tasks += 1;
+            groupedReport[patientId].total_tasks++;
+        };
+
+        // Add completed tasks
+        completedTasks.forEach((task) => {
+            addTaskToGroup(task, false);
         });
 
+        // Add pending tasks
+        pendingTasks.forEach((task) => {
+            addTaskToGroup(task, true);
+        });
+
+        // 7. Sort tasks patient-wise
+        Object.values(groupedReport).forEach((patient) => {
+            patient.tasks.sort((a, b) => {
+                const timeA = a.completed_at
+                    ? new Date(a.completed_at).getTime()
+                    : Number.MAX_SAFE_INTEGER;
+
+                const timeB = b.completed_at
+                    ? new Date(b.completed_at).getTime()
+                    : Number.MAX_SAFE_INTEGER;
+
+                return timeA - timeB;
+            });
+        });
+
+        // 8. Return response
         return res.status(200).json({
             success: true,
-            message:
-                "Caregiver patient-wise report fetched successfully",
+            message: "Caregiver patient-wise report fetched successfully",
 
-            caregiver_id: Number(caregiver_id),
+            caregiver_id: caregiverId,
+            start_date,
+            end_date,
 
             total_patients: Object.keys(groupedReport).length,
 
             data: Object.values(groupedReport),
         });
+
     } catch (error) {
         console.error(
             "Caregiver Patient Wise Report Error:",
