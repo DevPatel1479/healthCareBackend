@@ -317,8 +317,8 @@ model admin_audit_logs {
   action String @db.VarChar(30)
 
   target_user_id   Int?
-  target_user_role String @db.VarChar(30)
-  target_user_name String @db.VarChar(100)
+  target_user_role String? @db.VarChar(30)
+  target_user_name String? @db.VarChar(100)
 
   old_data Json?
   new_data Json?
