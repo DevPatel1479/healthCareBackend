@@ -23,6 +23,8 @@ import loginV2Routes from "./routes/v2/login.routes.js";
 import systemV2Routes from "./routes/v2/system.routes.js";
 import uploadV2Routes from "./routes/v2/file.upload.routes.js";
 import feedbackRoutes from "./routes/v2/feedback.routes.js";
+import adminUserRoutes from "./routes/v2/admin.routes.js";
+
 
 const app = express()
 
@@ -75,6 +77,8 @@ app.use("/api/v2", caregiverV2Routes);
 app.use("/api/v2", patientV2Routes);
 app.use("/api/v2", uploadV2Routes);
 app.use("/api/v2/feedback", feedbackRoutes);
+
+app.use("/api/v2/admin/users", adminUserRoutes);
 
 
 app.use(errorHandler)
